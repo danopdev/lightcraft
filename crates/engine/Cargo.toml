@@ -54,12 +54,15 @@ chrono = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lightcraft-fetch = { workspace = true }
 jiff = { workspace = true }
+zip = { workspace = true }
 # free space of the drive holding the preview cache (the low-disk alert; pure Rust: rustix / windows-sys)
 fs4 = { workspace = true }
 
 [features]
-# AI masks with SAM 3 (Object / Describe). Off for the web and CLI builds.
-sam = ["dep:lightcraft-segment", "lightcraft-gpu/sam"]
+# AI masks with SAM 3 or YOLO (Object / Describe). Off for the web and CLI builds.
+ai_mask = ["dep:lightcraft-segment"]
+sam = ["ai_mask", "lightcraft-gpu/sam"]
+yolo = ["ai_mask"]
 denoise = ["dep:lightcraft-denoise", "lightcraft-denoise/runtime", "lightcraft-gpu/denoise"]
 rawnind-model = ["denoise", "lightcraft-denoise/rawnind-model", "lightcraft-denoise-core/rawnind-model"]
 

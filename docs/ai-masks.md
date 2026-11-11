@@ -7,6 +7,10 @@ through wgpu (Vulkan / DX12), with the two necks and the text detector's DETR en
 decoder, and the rest on the CPU, falling back to the CPU when there is no usable GPU
 ([Where it runs](#where-it-runs)).
 
+The engine's `sam` and `yolo` Cargo features each enable the shared `ai_mask` feature.
+Enabling `ai_mask` alone adds no model backend; model detection and loading use only
+the enabled backends. SAM 3 downloads remain specific to the `sam` feature.
+
 **The model is optional.** It is not part of LightCraft, and nothing requires it: without it,
 Object, Describe and Lens Blur's **Find Subject** offer to download it, every other feature (and
 every existing mask, see below) works, and no render, export or command ever waits for it.
@@ -15,6 +19,74 @@ Lens Blur reuses this same optional SAM 3 model for **Find Subject**; it does no
 separate model. The automatic subject estimate used before Find Subject finishes (or when **Auto**
 is selected) uses existing person mattes when available, otherwise a local saliency heuristic, so
 that fallback does not require SAM 3.
+
+## Alternative: YOLO segmentation exports
+
+Native builds also run fixed-size YOLO26 and YOLOE instance-segmentation ONNX exports on the CPU.
+The desktop app enables YOLO support by default; custom builds without the `yolo` feature cannot
+install or run these models. Settings offers only the enabled model types and hides the AI Mask tab
+when neither backend is enabled.
+LightCraft does not load `.pt` checkpoints, download these models, or include their weights. Convert
+a trusted checkpoint offline with `tools/export-yolo-seg.py`; it creates a folder named after the
+checkpoint, containing `model.onnx` and `lightcraft-yolo.json`. `--output` is the parent directory
+for that folder and defaults to the directory containing the checkpoint. Add `--zip` to also create
+`<checkpoint-name>.zip` in the parent directory; the archive contains the named model folder, not
+the source checkpoint. Install Ultralytics and its export dependencies in a dedicated conversion
+environment:
+
+```sh
+python3 -m venv .venv-yolo-seg
+.venv-yolo-seg/bin/pip install -r tools/requirements-export-yolo-seg.txt
+.venv-yolo-seg/bin/python tools/export-yolo-seg.py \
+  --input-pt "$HOME/Downloads/yolo26/<segmentation-checkpoint>.pt" \
+  --output "$HOME/Downloads/lightcraft-yolo26" \
+  --zip
+```
+
+The default `--kind auto` detects `yolo26` or `yoloe` in the checkpoint filename. If it cannot
+identify the type, pass `--kind yolo26` or `--kind yoloe` explicitly.
+
+YOLOE text-prompt checkpoints (`*-seg.pt`) need prompts selected before export. The bundled
+`tools/yoloe-default-labels.txt` provides over 100 starter prompts for people, animals, objects and
+colored objects. Pass `--labels` with a text file containing one prompt per line to choose your own.
+The exporter bakes these prompts into the ONNX model and manifest; Describe matches those labels,
+and Object clicks select predicted masks. The prompts cannot be changed after export.
+
+```sh
+.venv-yolo-seg/bin/python tools/export-yolo-seg.py \
+  --input-pt "$HOME/Downloads/yoloe-11l-seg.pt" \
+  --output "$HOME/Downloads/lightcraft-yoloe" \
+  --zip
+LIGHTCRAFT_SEGMENTATION_MODEL_DIR="$HOME/Downloads/lightcraft-yoloe/yoloe-11l-seg" lightcraft
+```
+
+For custom prompts, create a UTF-8 text file with one phrase per line (for example `white dog` and
+`black dog`) and pass `--labels "$HOME/Downloads/yoloe-prompts.txt"`.
+
+For YOLO26, set the same environment variable to the checkpoint-named folder under the output
+directory. Replace the example checkpoint path with the actual checkpoint in your download folder.
+YOLO Describe accepts only the exported labels, not free-form concepts; the fixed 640 × 640 graph
+runs on the CPU. The model must be an instance-segmentation checkpoint, and its export folder must
+contain both output files. Temporary exports are removed; the source checkpoint is not modified.
+This conversion path does not support SAM 3.1, SAM 3 LiteText, or OpenVINO packages.
+
+Only convert `.pt` files you trust: loading a checkpoint in Python may execute pickle code. Keep
+the checkpoint and exported weights in a location covered by their own model licence.
+
+## Managing models
+
+Open **Settings → AI Mask** to install, choose or remove a local model. Install from multiple
+model files, a model folder, or a ZIP archive. SAM 3 needs `model.safetensors`, `vocab.json` and
+`merges.txt`; converted YOLO exports need `model.onnx` and `lightcraft-yolo.json`. ZIP imports
+accept these files in a folder inside the archive; unrelated files are ignored, duplicate model
+files and unsafe archive paths are refused. Large copies and ONNX validation run in the
+background.
+
+SAM 3 imports are treated as accepted by default. YOLO weights remain user-provided and their
+licence is the user's responsibility. Installed models are kept directly under
+`<LightCraft config>/models/<model-id>`: SAM 3 uses `models/sam3`, and a model named `abc` uses
+`models/abc`. The existing `LIGHTCRAFT_SEGMENTATION_MODEL_DIR` and `LIGHTCRAFT_SAM3_DIR`
+overrides continue to take precedence and cannot be changed in Settings.
 
 ## Using them
 
@@ -293,8 +365,11 @@ Therefore:
 | `segment.model.cancel` | `{}` | stop it (it resumes next time) → `{cancelled}` |
 
 `remote` reports the configured endpoint, not its health. `installed` describes local weights only.
-`backend` is where the model runs and how long the last photo took ([Where it runs](#where-it-runs)); `null` in a
-build without AI masks.
+`backend` is where SAM 3 runs and how long the last photo took ([Where it runs](#where-it-runs)); it is `null`
+when SAM 3 is unavailable or a YOLO model is selected.
+For a YOLO export, `sizeBytes` is the ONNX file size and `license` / `licenseUrl` are null because
+LightCraft does not determine the user's model licence; SAM 3 reports its known download size and
+licence instead.
 `download` is `{running, done, total, file, error, cancelled, finished}`: `cancelled` is true when the last
 download was cancelled (its `error` says so in words; decide on the flag). An AI mask command refused because
 the model is not installed (or still downloading) fails with an error that starts with "The SAM 3 model is

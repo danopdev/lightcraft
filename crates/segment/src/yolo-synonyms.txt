@@ -1,0 +1,13 @@
+# Original LightCraft matching rules, written for the YOLO description matcher.
+# generalize: a query word can match the broader label word, not vice versa.
+# equivalent: the words are interchangeable in a complete description.
+generalize person man woman boy girl adult child people men women children
+generalize dog puppy puppies
+generalize cat kitten kittens
+equivalent with holding carrying hold carry held carried holds carries
+equivalent car automobile
+equivalent bicycle bike
+equivalent motorcycle motorbike
+equivalent airplane aeroplane plane
+equivalent couch sofa
+equivalent gray grey

@@ -1,4 +1,4 @@
-//! The SAM 3 worker thread: it owns the model and the last encoded photo, and runs every
+//! The AI mask worker thread: it owns the model and the last encoded photo, and runs every
 //! request (load, render the model input, encode, clicks, descriptions, detail passes) in
 //! turn. The session only sends jobs and receives outcomes over channels, so no thread ever
 //! waits on a lock the model holds, and the UI thread never runs the model.
@@ -33,10 +33,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use lightcraft_develop::SegMask;
-use lightcraft_segment::{
-    BackboneAccel, Device, Encoded, Sam3, WeightReader,
-    remote::{self, Operation, Request, text_logits},
-};
+#[cfg(feature = "yolo")]
+use lightcraft_segment::Yolo;
+#[cfg(feature = "sam")]
+use lightcraft_segment::remote::{self, Operation, Request};
+#[cfg(feature = "sam")]
+use lightcraft_segment::{BackboneAccel, WeightReader};
+use lightcraft_segment::{Device, Encoded as Sam3Encoded, Sam3, remote::text_logits};
 
 use super::{Input, Prompt, Tag};
 use crate::media::RenderJob;
@@ -236,9 +239,11 @@ fn moves(loaded: &Placement, wanted: &Placement, best_is_cpu: bool) -> bool {
 }
 
 /// Builds the GPU backbone from the checkpoint (`lightcraft_gpu::sam3::backbone`; tests use fakes).
+#[cfg(feature = "sam")]
 type MakeAccel = fn(&WeightReader) -> Result<Box<dyn BackboneAccel>, String>;
 
 /// Load the model in `dir` as `placement` says, on `best` (candle's best device).
+#[cfg(feature = "sam")]
 fn load(dir: &Path, best: Device, placement: &Placement, make: MakeAccel) -> lightcraft_segment::Result<Sam3> {
     match placement {
         Placement::Best => Sam3::load_on(dir, best),
@@ -349,6 +354,7 @@ impl Worker {
     }
 
     /// Where the model runs (ran, once unloaded) and how long the last photo took.
+    #[cfg(feature = "sam")]
     pub fn backend(&self) -> Backend {
         self.shared.backend.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -372,7 +378,7 @@ impl Worker {
         // (re)start the thread
         let (tx, rx) = mpsc::channel();
         let shared = self.shared.clone();
-        match std::thread::Builder::new().name("sam3".into()).spawn(move || run(&rx, &shared, IDLE_UNLOAD, lightcraft_segment::GPU_BUILD)) {
+        match std::thread::Builder::new().name("ai-mask".into()).spawn(move || run(&rx, &shared, IDLE_UNLOAD, lightcraft_segment::GPU_BUILD)) {
             Ok(t) => {
                 self.thread = Some(t);
                 self.tx = Some(tx.clone());
@@ -389,11 +395,41 @@ impl Worker {
 /// The model and the last encoded photo.
 #[derive(Default)]
 struct State {
-    model: Option<(PathBuf, Sam3)>,
+    model: Option<(PathBuf, Model)>,
     /// Where the model was loaded to run, and whether candle's best device was the CPU then.
     placement: Option<(Placement, bool)>,
-    cache: Option<(u64, Encoded)>,
+    cache: Option<(u64, ModelEncoded)>,
+    #[cfg(feature = "sam")]
     remote: Option<remote::Client>,
+}
+
+enum Model {
+    Sam3(Sam3),
+    #[cfg(feature = "yolo")]
+    Yolo(Yolo),
+}
+
+enum ModelEncoded {
+    Sam3(Sam3Encoded),
+    #[cfg(feature = "yolo")]
+    Yolo(lightcraft_segment::yolo::Encoded),
+}
+
+pub(super) fn is_yolo_model(dir: &std::path::Path) -> bool {
+    #[cfg(feature = "yolo")]
+    return Yolo::can_load(dir);
+    #[cfg(not(feature = "yolo"))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+fn remote_endpoint() -> Option<String> {
+    #[cfg(feature = "sam")]
+    return remote::configured();
+    #[cfg(not(feature = "sam"))]
+    None
 }
 
 /// Whether `later` makes `job` pointless (it asks for the same selection again).
@@ -418,10 +454,10 @@ fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
             match rx.recv_timeout(idle) {
                 Ok(j) => queue.push_back(j),
                 Err(RecvTimeoutError::Timeout) => {
-                    if state.model.is_some() || state.remote.is_some() {
+                    if state.model.is_some() || remote_is_loaded(&state) {
                         state = State::default();
                         shared.loaded.store(false, Ordering::SeqCst);
-                        log::info!("SAM 3 unloaded after {} minutes without use", idle.as_secs() / 60);
+                        log::info!("AI mask model unloaded after {} minutes without use", idle.as_secs() / 60);
                     }
                     continue;
                 }
@@ -442,8 +478,8 @@ fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
             continue;
         }
         // on candle's GPU: what a retry on the CPU needs (running the job takes them)
-        let on_gpu = metal && gpu_failed.is_none() && !job.cpu && lightcraft_gpu::env_off_reason().is_none() && remote::configured().is_none();
-        let retry = on_gpu.then(|| (job.kind.clone(), job.render.clone()));
+        let on_gpu = metal && gpu_failed.is_none() && !job.cpu && lightcraft_gpu::env_off_reason().is_none() && remote_endpoint().is_none();
+        let retry = (on_gpu && !is_yolo_model(&job.dir)).then(|| (job.kind.clone(), job.render.clone()));
         let mut result = attempt(&mut state, shared, &mut job, gpu_failed.as_deref());
         let mut notice = None;
         let failed_why = match &result {
@@ -453,7 +489,7 @@ fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
         if let (Some(why), Some((kind, render))) = (failed_why, retry) {
             // the GPU may be the cause (e.g. a kernel its compiler can't build, issue #1974): free
             // the model there and try once on the CPU
-            log::warn!("SAM 3 failed on the GPU ({why}); trying the CPU");
+            log::warn!("AI mask model failed on the GPU ({why}); trying the CPU");
             state = State::default();
             (job.kind, job.render) = (kind, render);
             let reason = format!("the GPU couldn't run it ({why}); the CPU until LightCraft restarts");
@@ -466,7 +502,7 @@ fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
                 }
                 Err(e) => {
                     // the CPU fails too, so the GPU isn't the cause: the next job uses it again
-                    log::warn!("SAM 3 failed on the CPU too: {}", e.message());
+                    log::warn!("AI mask model failed on the CPU too: {}", e.message());
                     state = State::default();
                 }
             }
@@ -475,7 +511,7 @@ fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
         if result.is_err() && !is_detail {
             state.cache = None;
         }
-        shared.loaded.store(state.model.is_some() || state.remote.is_some(), Ordering::SeqCst);
+        shared.loaded.store(state.model.is_some() || remote_is_loaded(&state), Ordering::SeqCst);
         drop(done);
         let _ = job.reply.send(Outcome { tag: job.tag, result, superseded: false, notice });
     }
@@ -483,12 +519,22 @@ fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
 
 /// Run `job`, on the CPU when `failed` says the GPU failed this session. A panic is a [`Failure::Model`] and drops
 /// what the model kept.
+fn remote_is_loaded(state: &State) -> bool {
+    #[cfg(feature = "sam")]
+    return state.remote.is_some();
+    #[cfg(not(feature = "sam"))]
+    {
+        let _ = state;
+        false
+    }
+}
+
 fn attempt(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&str>) -> Result<Option<SegMask>, Failure> {
     match std::panic::catch_unwind(AssertUnwindSafe(|| run_job(state, shared, job, failed))) {
         Ok(r) => r,
         Err(p) => {
             let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
-            log::error!("SAM 3 panicked: {why}");
+            log::error!("AI mask model panicked: {why}");
             // don't trust what the model kept: load it again next time
             *state = State::default();
             Err(Failure::Model("the AI model failed unexpectedly (it will be reloaded on the next try)".into()))
@@ -498,7 +544,36 @@ fn attempt(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&st
 
 /// The model for `dir`, loading it when needed (and again when the GPU was switched on or off, or
 /// the CPU chosen or not: `cpu`; `failed`: the GPU failed this session, see [`wanted`]).
-fn model<'a>(state: &'a mut State, shared: &Shared, dir: &Path, cpu: bool, failed: Option<&str>) -> Result<&'a mut Sam3, Failure> {
+fn model<'a>(state: &'a mut State, shared: &Shared, dir: &Path, cpu: bool, failed: Option<&str>) -> Result<&'a mut Model, Failure> {
+    let is_yolo = is_yolo_model(dir);
+    let matches_model = |model: &Model| match model {
+        Model::Sam3(_) => !is_yolo,
+        #[cfg(feature = "yolo")]
+        Model::Yolo(_) => is_yolo,
+    };
+    if is_yolo {
+        if !state.model.as_ref().is_some_and(|(d, m)| d == dir && matches_model(m)) {
+            state.model = None;
+            state.placement = None;
+            state.cache = None;
+            let _busy = Flag::raise(&shared.encoding);
+            #[cfg(feature = "yolo")]
+            let t = web_time::Instant::now();
+            #[cfg(feature = "yolo")]
+            let m = Yolo::load(dir)?;
+            #[cfg(feature = "yolo")]
+            log::info!("YOLO AI mask model loaded in {:?}", t.elapsed());
+            #[cfg(not(feature = "yolo"))]
+            return Err("YOLO models are not enabled in this build".into());
+            #[cfg(feature = "yolo")]
+            {
+                state.model = Some((dir.to_path_buf(), Model::Yolo(m)));
+                shared.loaded.store(true, Ordering::SeqCst);
+            }
+        }
+        return state.model.as_mut().map(|(_, m)| m).ok_or_else(|| "the model did not load".into());
+    }
+
     let now = state.placement.as_ref().map(|(_, best_is_cpu)| wanted(*best_is_cpu, cpu, failed));
     let stale = state.placement.as_ref().zip(now.as_ref()).is_some_and(|((p, best_is_cpu), now)| moves(p, now, *best_is_cpu));
     if let (false, Some((p, _)), Some(now)) = (stale, state.placement.as_mut(), now) {
@@ -511,7 +586,7 @@ fn model<'a>(state: &'a mut State, shared: &Shared, dir: &Path, cpu: bool, faile
             *p = now;
         }
     }
-    if stale || state.model.as_ref().is_none_or(|(d, _)| d != dir) {
+    if stale || !state.model.as_ref().is_some_and(|(d, m)| d == dir && matches_model(m)) {
         state.model = None;
         state.placement = None;
         state.cache = None;
@@ -523,10 +598,13 @@ fn model<'a>(state: &'a mut State, shared: &Shared, dir: &Path, cpu: bool, faile
         let best = if skip { Device::Cpu } else { lightcraft_segment::best_device() };
         let best_is_cpu = if skip { !cfg!(target_os = "macos") } else { best.is_cpu() };
         let placement = wanted(best_is_cpu, cpu, failed);
+        #[cfg(feature = "sam")]
         let m = load(dir, best, &placement, lightcraft_gpu::sam3::backbone)?;
+        #[cfg(not(feature = "sam"))]
+        let m = Sam3::load_cpu(dir)?;
         log::info!("SAM 3 loaded in {:?}: the backbone on the {}, the rest on the {}", t.elapsed(), m.backbone_device(), m.heads_device());
         note_loaded(shared, &m, &placement);
-        state.model = Some((dir.to_path_buf(), m));
+        state.model = Some((dir.to_path_buf(), Model::Sam3(m)));
         state.placement = Some((placement, best_is_cpu));
         shared.loaded.store(true, Ordering::SeqCst);
     }
@@ -552,42 +630,53 @@ fn render(job: &mut Job) -> Result<Input, String> {
 }
 
 /// The model and the encoded photo `job.key` (rendering and encoding it when needed).
-fn encoded<'a>(state: &'a mut State, shared: &Shared, job: &mut Job, failed: Option<&str>) -> Result<(&'a mut Sam3, &'a mut Encoded), Failure> {
+fn encoded<'a>(state: &'a mut State, shared: &Shared, job: &mut Job, failed: Option<&str>) -> Result<(&'a mut Model, &'a mut ModelEncoded), Failure> {
     model(state, shared, &job.dir, job.cpu, failed)?;
     if state.cache.as_ref().is_none_or(|(k, _)| *k != job.key) {
         state.cache = None;
         let input = render(job)?;
         let _busy = Flag::raise(&shared.encoding);
-        let m = state.model.as_mut().map(|(_, m)| m).ok_or("the model did not load")?;
         let t = web_time::Instant::now();
-        let enc = m.encode(&input.rgb, input.w, input.h);
-        let encode = t.elapsed();
-        note_run(shared, m, None);
-        let mut enc = enc?;
-        m.prepare_clicks(&mut enc)?;
-        let analyze = t.elapsed();
-        // both times together, once the whole analysis worked: never one photo's encoder with another's total
-        {
-            let mut b = shared.backend.lock().unwrap_or_else(PoisonError::into_inner);
-            (b.encode_ms, b.analyze_ms) = (Some(millis(encode)), Some(millis(analyze)));
-        }
-        log::info!(
-            "SAM 3 analyzed {}×{} in {analyze:?}: backbone {encode:?} on the {}, click features {:?} on the {}",
-            input.w,
-            input.h,
-            m.backbone_device(),
-            analyze.saturating_sub(encode),
-            m.heads_device()
-        );
+        let enc = match state.model.as_mut().map(|(_, m)| m) {
+            Some(Model::Sam3(m)) => {
+                let enc = m.encode(&input.rgb, input.w, input.h);
+                let encode = t.elapsed();
+                note_run(shared, m, None);
+                let mut enc = enc?;
+                m.prepare_clicks(&mut enc)?;
+                let analyze = t.elapsed();
+                {
+                    let mut b = shared.backend.lock().unwrap_or_else(PoisonError::into_inner);
+                    (b.encode_ms, b.analyze_ms) = (Some(millis(encode)), Some(millis(analyze)));
+                }
+                log::info!(
+                    "SAM 3 analyzed {}×{} in {analyze:?}: backbone {encode:?} on the {}, click features {:?} on the {}",
+                    input.w,
+                    input.h,
+                    m.backbone_device(),
+                    analyze.saturating_sub(encode),
+                    m.heads_device()
+                );
+                ModelEncoded::Sam3(enc)
+            }
+            #[cfg(feature = "yolo")]
+            Some(Model::Yolo(m)) => {
+                let enc = m.encode(&input.rgb, input.w, input.h)?;
+                log::info!("YOLO AI mask model encoded {}×{} in {:?}", input.w, input.h, t.elapsed());
+                ModelEncoded::Yolo(enc)
+            }
+            None => return Err("the model did not load".into()),
+        };
         state.cache = Some((job.key, enc));
     }
     let State { model, cache, .. } = state;
-    match (model.as_mut(), cache.as_mut()) {
-        (Some((_, m)), Some((_, e))) => Ok((m, e)),
+    match (model.as_mut().map(|(_, m)| m), cache.as_mut().map(|(_, enc)| enc)) {
+        (Some(m), Some(enc)) => Ok((m, enc)),
         _ => Err("the model is not ready".into()),
     }
 }
 
+#[cfg(feature = "sam")]
 fn remote_job(state: &mut State, shared: &Shared, job: &mut Job, endpoint: &str) -> Result<Option<SegMask>, String> {
     let _busy = Flag::raise(&shared.encoding);
     if state.remote.is_none() {
@@ -637,7 +726,10 @@ fn remote_job(state: &mut State, shared: &Shared, job: &mut Job, endpoint: &str)
 }
 
 fn run_job(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&str>) -> Result<Option<SegMask>, Failure> {
-    if let Some(endpoint) = remote::configured() {
+    #[cfg(feature = "sam")]
+    if let Some(endpoint) = remote::configured()
+        && !is_yolo_model(&job.dir)
+    {
         let result = remote_job(state, shared, job, &endpoint);
         if result.is_err() {
             state.remote = None;
@@ -652,23 +744,19 @@ fn run_job(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&st
         }
         Kind::Clicks(clicks) => {
             let (m, enc) = encoded(state, shared, job, failed)?;
-            let p = m.segment_clicks(enc, &clicks)?;
-            Ok(Some(SegMask::from_logits(side, &p.logits)))
+            Ok(segment_clicks(m, enc, &clicks)?.map(|logits| SegMask::from_logits(side, &logits)))
         }
         Kind::Text(text) => {
             let (m, enc) = encoded(state, shared, job, failed)?;
-            let logits = text_logits(m, enc, &text)?;
-            // the text heads may have moved to the CPU on the way (a failure on the GPU)
-            shared.backend.lock().unwrap_or_else(PoisonError::into_inner).heads = Some(m.heads_device());
+            let logits = segment_text(m, enc, &text)?;
+            note_heads(shared, m);
             Ok(logits.map(|l| SegMask::from_logits(side, &l)))
         }
         Kind::Subject { focus } => {
             let (m, enc) = encoded(state, shared, job, failed)?;
-            // (the reference score threshold, as Describe uses)
-            let subject = m.segment_subject(enc, focus, 0.5)?;
-            // the text heads may have moved to the CPU on the way (a failure on the GPU), as for Describe
-            shared.backend.lock().unwrap_or_else(PoisonError::into_inner).heads = Some(m.heads_device());
-            Ok(subject.map(|p| SegMask::from_logits(side, &p.logits)))
+            let logits = segment_subject(m, enc, focus)?;
+            note_heads(shared, m);
+            Ok(logits.map(|l| SegMask::from_logits(side, &l)))
         }
         #[cfg(test)]
         #[allow(clippy::panic)]
@@ -684,14 +772,20 @@ fn run_job(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&st
             let input = render(job)?;
             let m = model(state, shared, &job.dir, job.cpu, failed)?;
             let t = web_time::Instant::now();
-            let enc = m.encode(&input.rgb, input.w, input.h);
-            note_detail(shared, m);
-            let mut enc = enc?;
+            let mut enc = match m {
+                Model::Sam3(m) => {
+                    let enc = m.encode(&input.rgb, input.w, input.h);
+                    note_detail(shared, m);
+                    ModelEncoded::Sam3(enc?)
+                }
+                #[cfg(feature = "yolo")]
+                Model::Yolo(m) => ModelEncoded::Yolo(m.encode(&input.rgb, input.w, input.h)?),
+            };
             let (rw, rh) = (region[2] - region[0], region[3] - region[1]);
             if !(rw > 0.0 && rh > 0.0) {
                 return Ok(None);
             }
-            let logits = match prompt {
+            let pred = match prompt {
                 Prompt::Clicks(clicks) => {
                     let inside: Vec<lightcraft_segment::Click> = clicks
                         .iter()
@@ -702,13 +796,77 @@ fn run_job(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&st
                     if !inside.iter().any(|c| c.positive) {
                         return Ok(None);
                     }
-                    Some(m.segment_clicks(&mut enc, &inside)?.logits)
+                    segment_clicks(m, &mut enc, &inside)?
                 }
-                Prompt::Text(text) => text_logits(m, &mut enc, &text)?,
+                Prompt::Text(text) => {
+                    let logits = segment_text(m, &mut enc, &text)?;
+                    note_heads(shared, m);
+                    logits
+                }
             };
-            log::info!("SAM 3 detail pass ({}×{}) in {:?}", input.w, input.h, t.elapsed());
-            Ok(logits.map(|l| SegMask::from_logits_in(side, &l, region)))
+            log::info!("AI mask detail pass ({}×{}) in {:?}", input.w, input.h, t.elapsed());
+            Ok(pred.map(|logits| SegMask::from_logits_in(side, &logits, region)))
         }
+    }
+}
+
+fn segment_clicks(model: &mut Model, encoded: &mut ModelEncoded, clicks: &[lightcraft_segment::Click]) -> Result<Option<Vec<f32>>, Failure> {
+    #[cfg(feature = "yolo")]
+    {
+        return match (model, encoded) {
+            (Model::Sam3(model), ModelEncoded::Sam3(encoded)) => Ok(Some(model.segment_clicks(encoded, clicks)?.logits)),
+            (Model::Yolo(model), ModelEncoded::Yolo(encoded)) => Ok(model.segment_clicks(encoded, clicks)?.map(|p| p.logits)),
+            _ => Err("the encoded image does not match the loaded AI mask model".into()),
+        };
+    }
+    #[cfg(not(feature = "yolo"))]
+    {
+        let (Model::Sam3(model), ModelEncoded::Sam3(encoded)) = (model, encoded);
+        Ok(Some(model.segment_clicks(encoded, clicks)?.logits))
+    }
+}
+
+fn segment_text(model: &mut Model, encoded: &mut ModelEncoded, text: &str) -> Result<Option<Vec<f32>>, Failure> {
+    #[cfg(feature = "yolo")]
+    {
+        return match (model, encoded) {
+            (Model::Sam3(model), ModelEncoded::Sam3(encoded)) => Ok(text_logits(model, encoded, text)?),
+            (Model::Yolo(model), ModelEncoded::Yolo(encoded)) => Ok(model.segment_text(encoded, text)?.map(|p| p.logits)),
+            _ => Err("the encoded image does not match the loaded AI mask model".into()),
+        };
+    }
+    #[cfg(not(feature = "yolo"))]
+    {
+        let (Model::Sam3(model), ModelEncoded::Sam3(encoded)) = (model, encoded);
+        Ok(text_logits(model, encoded, text)?)
+    }
+}
+
+fn segment_subject(model: &mut Model, encoded: &mut ModelEncoded, focus: Option<(f32, f32)>) -> Result<Option<Vec<f32>>, Failure> {
+    #[cfg(feature = "yolo")]
+    {
+        return match (model, encoded) {
+            (Model::Sam3(model), ModelEncoded::Sam3(encoded)) => Ok(model.segment_subject(encoded, focus, 0.5)?.map(|p| p.logits)),
+            (Model::Yolo(model), ModelEncoded::Yolo(encoded)) => Ok(model.segment_subject(encoded, focus)?.map(|p| p.logits)),
+            _ => Err("the encoded image does not match the loaded AI mask model".into()),
+        };
+    }
+    #[cfg(not(feature = "yolo"))]
+    {
+        let (Model::Sam3(model), ModelEncoded::Sam3(encoded)) = (model, encoded);
+        Ok(model.segment_subject(encoded, focus, 0.5)?.map(|p| p.logits))
+    }
+}
+
+fn note_heads(shared: &Shared, model: &Model) {
+    #[cfg(feature = "yolo")]
+    if let Model::Sam3(model) = model {
+        shared.backend.lock().unwrap_or_else(PoisonError::into_inner).heads = Some(model.heads_device());
+    }
+    #[cfg(not(feature = "yolo"))]
+    {
+        let Model::Sam3(model) = model;
+        shared.backend.lock().unwrap_or_else(PoisonError::into_inner).heads = Some(model.heads_device());
     }
 }
 
@@ -799,8 +957,10 @@ mod tests {
     }
 
     /// A GPU backbone that answers with zeros, or fails on every photo.
+    #[cfg(feature = "sam")]
     struct FakeGpu(bool);
 
+    #[cfg(feature = "sam")]
     impl BackboneAccel for FakeGpu {
         fn forward(&self, _: &[f32]) -> Result<Vec<f32>, String> {
             if self.0 { Err("device lost".into()) } else { Ok(vec![0.0; 1024 * 72 * 72]) }
@@ -810,18 +970,22 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sam")]
     fn fake_gpu(_: &WeightReader) -> Result<Box<dyn BackboneAccel>, String> {
         Ok(Box::new(FakeGpu(false)))
     }
 
+    #[cfg(feature = "sam")]
     fn failing_gpu(_: &WeightReader) -> Result<Box<dyn BackboneAccel>, String> {
         Ok(Box::new(FakeGpu(true)))
     }
 
+    #[cfg(feature = "sam")]
     fn no_gpu(_: &WeightReader) -> Result<Box<dyn BackboneAccel>, String> {
         Err("no GPU adapter".into())
     }
 
+    #[cfg(feature = "sam")]
     #[allow(clippy::panic)]
     fn never(_: &WeightReader) -> Result<Box<dyn BackboneAccel>, String> {
         panic!("the GPU backbone was built")
@@ -877,6 +1041,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "sam")]
     fn with_the_cpu_chosen_the_gpu_backbone_is_never_built() {
         let dir = empty_model("chosen");
         // candle loads on the CPU (and fails: the checkpoint is empty), without touching the GPU
@@ -886,6 +1051,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "sam")]
     fn the_gpu_backbone_loads_and_reports_where_it_runs() {
         let dir = empty_model("gpu");
         let m = load(&dir, Device::Cpu, &Placement::GpuBackbone, fake_gpu).unwrap();
@@ -906,6 +1072,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "sam")]
     fn with_the_gpu_switched_off_the_gpu_backbone_is_never_built() {
         let dir = empty_model("off");
         let off = Placement::Cpu("disabled by LIGHTCRAFT_GPU_BACKEND=off".into());
@@ -916,6 +1083,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "sam")]
     fn a_gpu_that_cannot_be_used_leaves_the_backbone_to_the_cpu() {
         let dir = empty_model("nogpu");
         // without an adapter candle loads the backbone (failing here only for the empty checkpoint)
@@ -1054,6 +1222,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "sam")]
     fn a_detail_pass_leaves_the_last_photos_times_alone() {
         let dir = empty_model("detail");
         let m = load(&dir, Device::Cpu, &Placement::GpuBackbone, failing_gpu).unwrap();
