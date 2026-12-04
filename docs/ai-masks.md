@@ -240,7 +240,16 @@ the Mozilla root certificates; no OpenSSL, `ring` or `aws-lc`, nothing compiled 
 Put `model.safetensors`, `vocab.json` and `merges.txt` from `facebook/sam3` in the model folder:
 `models/sam3/` in the settings folder above, or the folder `LIGHTCRAFT_SAM3_DIR` names. It must be
 the Hugging Face format (3,439,938,512 bytes): `sam3.safetensors` from community mirrors, renamed, is
-Meta's original checkpoint, and LightCraft says so instead of loading it. Developers
+Meta's original checkpoint, and LightCraft says so instead of loading it.
+
+LightCraft also accepts a Hugging Face-named checkpoint with 8-bit affine weights in groups of 64
+and its matching `config.json`, `vocab.json` and `merges.txt`. It runs on the CPU even when GPU
+acceleration is enabled. On loading, each quantized linear matrix is converted once to Candle's Q8
+format; Candle then uses quantized matrix operations. Token embeddings stay in their original packed
+format and only the requested rows are decoded. The conversion and activation quantization can change
+the results. Other quantized formats, including 4-bit checkpoints, are not supported.
+
+Developers
 can use the installer scripts, which download from Hugging Face with your token and verify the
 weights:
 

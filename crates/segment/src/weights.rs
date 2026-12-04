@@ -29,6 +29,7 @@ pub struct Weights {
     file: Mutex<File>,
     entries: HashMap<String, Entry>,
     data_start: u64,
+    quantized: bool,
 }
 
 impl Weights {
@@ -52,6 +53,7 @@ impl Weights {
             }
             let dtype = match v.get("dtype").and_then(|d| d.as_str()) {
                 Some("F32") => Ok(DType::F32),
+                Some("U32") => Ok(DType::U32),
                 other => Err(format!("{other:?}")),
             };
             let shape: Vec<usize> = v
@@ -75,7 +77,26 @@ impl Weights {
             }
             entries.insert(name, Entry { dtype, shape, start, end });
         }
-        Ok(Arc::new(Self { file: Mutex::new(file), entries, data_start: 8 + n }))
+        let quantized = entries.values().any(|e| e.dtype == Ok(DType::U32));
+        if quantized {
+            let config_path = path.with_file_name("config.json");
+            let config_file = File::open(&config_path).map_err(|e| Error::Model(format!("{}: {e}", config_path.display())))?;
+            let mut config = Vec::new();
+            config_file.take((4 << 20) + 1).read_to_end(&mut config).map_err(|e| Error::Model(format!("{}: {e}", config_path.display())))?;
+            if config.len() > 4 << 20 {
+                return Err(Error::Model(format!("{}: config is too large", config_path.display())));
+            }
+            let config: serde_json::Value = serde_json::from_slice(&config).map_err(|e| Error::Model(format!("{}: {e}", config_path.display())))?;
+            let q = &config["quantization_config"];
+            if q["bits"].as_u64() != Some(8) || q["group_size"].as_u64() != Some(64) || q["mode"].as_str() != Some("affine") {
+                return Err(Error::Model("unsupported quantization: expected 8-bit affine weights with groups of 64".into()));
+            }
+        }
+        Ok(Arc::new(Self { file: Mutex::new(file), entries, data_start: 8 + n, quantized }))
+    }
+
+    pub fn quantized(&self) -> bool {
+        self.quantized
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -95,9 +116,7 @@ impl Weights {
     /// Tensor `name` as stored, on the CPU.
     pub fn read(&self, name: &str) -> Result<Tensor> {
         let e = self.entries.get(name).ok_or_else(|| Error::Model(format!("missing tensor `{name}`")))?;
-        if let Err(dtype) = &e.dtype {
-            return Err(Error::Model(format!("{name}: unsupported dtype {dtype} (the SAM 3 checkpoint is F32)")));
-        }
+        let dtype = e.dtype.as_ref().map_err(|dtype| Error::Model(format!("{name}: unsupported dtype {dtype}")))?;
         // checked against the file's length in `open`
         let len = usize::try_from(e.end.saturating_sub(e.start)).map_err(|_| Error::Model(format!("{name}: too large")))?;
         let mut bytes = vec![0u8; len];
@@ -106,8 +125,17 @@ impl Weights {
             f.seek(SeekFrom::Start(self.data_start + e.start)).map_err(|err| Error::Model(format!("{name}: {err}")))?;
             f.read_exact(&mut bytes).map_err(|err| Error::Model(format!("{name}: {err}")))?;
         }
-        let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
-        Ok(Tensor::from_vec(v, e.shape.as_slice(), &Device::Cpu)?)
+        match dtype {
+            DType::F32 => {
+                let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+                Ok(Tensor::from_vec(v, e.shape.as_slice(), &Device::Cpu)?)
+            }
+            DType::U32 => {
+                let v: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+                Ok(Tensor::from_vec(v, e.shape.as_slice(), &Device::Cpu)?)
+            }
+            _ => Err(Error::Model(format!("{name}: unsupported dtype {dtype:?}"))),
+        }
     }
 }
 
@@ -120,6 +148,17 @@ impl SimpleBackend for Backend {
         if let Some(stored) = self.0.shape(name)
             && stored != s.dims()
         {
+            if self.0.quantized && stored.len() == 4 && s.dims().len() == 4 && name.ends_with(".weight") {
+                let expected = s.dims();
+                let perm = if stored == [expected[0], expected[2], expected[3], expected[1]] {
+                    [0, 3, 1, 2]
+                } else if stored == [expected[1], expected[2], expected[3], expected[0]] {
+                    [3, 0, 1, 2]
+                } else {
+                    candle_core::bail!("shape mismatch for {name}: expected {s:?}, got {stored:?}")
+                };
+                return self.get_unchecked(name, dtype, dev)?.permute(perm)?.contiguous();
+            }
             candle_core::bail!("shape mismatch for {name}: expected {s:?}, got {stored:?}")
         }
         self.get_unchecked(name, dtype, dev)
@@ -127,6 +166,9 @@ impl SimpleBackend for Backend {
 
     fn get_unchecked(&self, name: &str, dtype: DType, dev: &Device) -> candle_core::Result<Tensor> {
         let t = self.0.read(name).map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+        if dtype == DType::U32 && t.dtype() != DType::U32 {
+            candle_core::bail!("{name}: expected packed U32 weights, got {:?}", t.dtype());
+        }
         t.to_dtype(dtype)?.to_device(dev)
     }
 
@@ -197,5 +239,37 @@ pub(crate) mod tests {
         for f in [ok, short, huge, wrap, p] {
             let _ = std::fs::remove_file(f);
         }
+    }
+
+    #[test]
+    fn quantized_convolutions_are_converted_and_other_formats_rejected() {
+        let dir = std::env::temp_dir().join(format!("lc-quantized-weights-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.safetensors");
+        let config = dir.join("config.json");
+        let header =
+            r#"{"conv.weight":{"dtype":"F32","shape":[2,2,2,3],"data_offsets":[0,96]},"packed":{"dtype":"U32","shape":[1],"data_offsets":[96,100]}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        for i in 0..24 {
+            bytes.extend_from_slice(&(i as f32).to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::write(&config, r#"{"quantization_config":{"bits":8,"group_size":64,"mode":"affine"}}"#).unwrap();
+        let backend = Backend(Weights::open(&path).unwrap());
+        let conv = backend.get(Shape::from((2, 3, 2, 2)), "conv.weight", candle_nn::Init::Const(0.0), DType::F32, &Device::Cpu).unwrap();
+        let conv = conv.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(conv[4], 1.0);
+        assert_eq!(conv[23], 23.0);
+        let transposed = backend.get(Shape::from((3, 2, 2, 2)), "conv.weight", candle_nn::Init::Const(0.0), DType::F32, &Device::Cpu).unwrap();
+        let transposed = transposed.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(transposed[8], 1.0);
+        assert_eq!(transposed[23], 23.0);
+        std::fs::write(&config, r#"{"quantization_config":{"bits":4,"group_size":64,"mode":"affine"}}"#).unwrap();
+        assert!(Weights::open(&path).err().unwrap().to_string().contains("unsupported quantization"));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(config).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

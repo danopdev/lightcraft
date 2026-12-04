@@ -9,7 +9,7 @@ use candle_core::{Device, Module, Tensor};
 use candle_nn::{Embedding, LayerNorm, VarBuilder};
 
 use crate::Result;
-use crate::nn::{Attention, Mlp, ln};
+use crate::nn::{AffineWeight, Attention, Mlp, ln};
 use crate::tokenizer::CONTEXT;
 
 const HIDDEN: usize = 1024;
@@ -25,11 +25,33 @@ struct Layer {
 }
 
 pub struct TextEncoder {
-    tokens: Embedding,
+    tokens: Tokens,
     positions: Tensor,
     layers: Vec<Layer>,
     final_ln: LayerNorm,
     device: Device,
+}
+
+enum Tokens {
+    Dense(Embedding),
+    Quantized(AffineWeight),
+}
+
+impl Tokens {
+    fn new(vb: VarBuilder) -> Result<Self> {
+        if vb.contains_tensor("scales") {
+            Ok(Self::Quantized(AffineWeight::load(HIDDEN, 49408, &vb)?))
+        } else {
+            Ok(Self::Dense(candle_nn::embedding(49408, HIDDEN, vb)?))
+        }
+    }
+
+    fn forward(&self, ids: &Tensor) -> candle_core::Result<Tensor> {
+        match self {
+            Self::Dense(e) => e.forward(ids),
+            Self::Quantized(e) => e.embedding(ids),
+        }
+    }
 }
 
 impl TextEncoder {
@@ -47,7 +69,7 @@ impl TextEncoder {
             });
         }
         Ok(Self {
-            tokens: candle_nn::embedding(49408, HIDDEN, e.pp("token_embedding"))?,
+            tokens: Tokens::new(e.pp("token_embedding"))?,
             positions: e.get((CONTEXT, HIDDEN), "position_embedding.weight")?.unsqueeze(0)?,
             layers,
             final_ln: ln(HIDDEN, EPS, vb.pp("final_layer_norm"))?,

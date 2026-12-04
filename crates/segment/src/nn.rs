@@ -4,8 +4,11 @@
 //! the Python/PyTorch SAM 3 code of Hugging Face Transformers (`models/sam3/modeling_sam3.py`, `models/sam3_tracker`), Copyright The HuggingFace
 //! Team and Meta Platforms, Inc.; translated to Rust on candle and restructured. See NOTICE.
 
+use std::sync::Arc;
+
+use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
 use candle_core::{D, DType, Device, Module, Tensor};
-use candle_nn::{LayerNorm, Linear, VarBuilder};
+use candle_nn::{LayerNorm, VarBuilder};
 
 use crate::{Result, cpu};
 
@@ -16,8 +19,103 @@ pub fn ln(d: usize, eps: f64, vb: VarBuilder) -> Result<LayerNorm> {
     Ok(candle_nn::layer_norm(d, eps, vb)?)
 }
 
+pub enum Linear {
+    Dense(candle_nn::Linear),
+    Quantized { weight: QMatMul, bias: Tensor },
+}
+
+impl Linear {
+    pub fn product(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        match self {
+            Self::Dense(l) => x.matmul(&l.weight().t()?),
+            Self::Quantized { weight, .. } => weight.forward(&x.contiguous()?),
+        }
+    }
+
+    pub fn bias(&self) -> Option<&Tensor> {
+        match self {
+            Self::Dense(l) => l.bias(),
+            Self::Quantized { bias, .. } => Some(bias),
+        }
+    }
+}
+
+impl Module for Linear {
+    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        match self {
+            Self::Dense(l) => l.forward(x),
+            Self::Quantized { bias, .. } => self.product(x)?.broadcast_add(bias),
+        }
+    }
+}
+
 pub fn linear(i: usize, o: usize, vb: VarBuilder) -> Result<Linear> {
-    Ok(candle_nn::linear(i, o, vb)?)
+    if vb.contains_tensor("scales") {
+        let bias = vb.get(o, "bias")?;
+        Ok(Linear::Quantized { weight: quantized_weight(i, o, &vb)?, bias })
+    } else {
+        Ok(Linear::Dense(candle_nn::linear(i, o, vb)?))
+    }
+}
+
+pub struct AffineWeight {
+    packed: Vec<u32>,
+    scales: Vec<f32>,
+    offsets: Vec<f32>,
+    input: usize,
+    output: usize,
+}
+
+impl AffineWeight {
+    pub fn load(i: usize, o: usize, vb: &VarBuilder) -> Result<Self> {
+        if !vb.device().is_cpu() || !i.is_multiple_of(64) {
+            return Err(crate::Error::Model("8-bit affine weights require CPU and input dimensions divisible by 64".into()));
+        }
+        let packed = vb.get_with_hints_dtype((o, i / 4), "weight", Default::default(), DType::U32)?.flatten_all()?.to_vec1::<u32>()?;
+        let scales: Vec<f32> = vb.get((o, i / 64), "scales")?.flatten_all()?.to_vec1()?;
+        let offsets: Vec<f32> = vb.get((o, i / 64), "biases")?.flatten_all()?.to_vec1()?;
+        if scales.iter().zip(&offsets).any(|(&s, &b)| !s.is_finite() || !b.is_finite() || !(s * 255.0 + b).is_finite()) {
+            return Err(crate::Error::Model("8-bit affine weights contain non-finite scales or values".into()));
+        }
+        Ok(Self { packed, scales, offsets, input: i, output: o })
+    }
+
+    fn append_row(&self, row: usize, values: &mut Vec<f32>) {
+        for col in 0..self.input {
+            let word = self.packed[row * (self.input / 4) + col / 4];
+            let group = row * (self.input / 64) + col / 64;
+            values.push(((word >> (8 * (col % 4))) & 255) as f32 * self.scales[group] + self.offsets[group]);
+        }
+    }
+
+    pub fn embedding(&self, ids: &Tensor) -> candle_core::Result<Tensor> {
+        let tokens = ids.flatten_all()?.to_vec1::<u32>()?;
+        let mut values = Vec::with_capacity(tokens.len() * self.input);
+        for token in tokens {
+            let row = token as usize;
+            if row >= self.output {
+                candle_core::bail!("embedding token {row} is outside the vocabulary");
+            }
+            self.append_row(row, &mut values);
+        }
+        let mut shape = ids.dims().to_vec();
+        shape.push(self.input);
+        Tensor::from_vec(values, shape, &Device::Cpu)
+    }
+
+    fn to_q8(&self) -> Result<QMatMul> {
+        // Candle's symmetric Q8 blocks differ from the checkpoint's affine groups.
+        let mut values = Vec::with_capacity(self.input * self.output);
+        for row in 0..self.output {
+            self.append_row(row, &mut values);
+        }
+        let dense = Tensor::from_vec(values, (self.output, self.input), &Device::Cpu)?;
+        Ok(QMatMul::QTensor(Arc::new(QTensor::quantize(&dense, GgmlDType::Q8_0)?)))
+    }
+}
+
+pub fn quantized_weight(i: usize, o: usize, vb: &VarBuilder) -> Result<QMatMul> {
+    AffineWeight::load(i, o, vb)?.to_q8()
 }
 
 /// Largest attention-score block computed at once (elements): the 5184-token global layers
@@ -299,10 +397,55 @@ pub fn to_vec(t: &Tensor) -> Result<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use candle_core::{DType, Device};
     use candle_nn::VarMap;
 
     use super::*;
+
+    #[test]
+    fn affine_weights_run_as_quantized_linears() {
+        let device = Device::Cpu;
+        let packed: Vec<u32> = (0..64).map(|i| (i * 3) | ((i * 2) << 8) | ((255 - i) << 16) | (i << 24)).collect();
+        let scales = vec![0.01f32, 0.02, 0.03, 0.04];
+        let offsets = vec![-0.4f32, -0.5, -0.6, -0.7];
+        let bias = vec![0.2f32, -0.3];
+        let mut tensors = HashMap::new();
+        tensors.insert("weight".to_string(), Tensor::from_vec(packed.clone(), (2, 32), &device).unwrap());
+        tensors.insert("scales".to_string(), Tensor::from_vec(scales.clone(), (2, 2), &device).unwrap());
+        tensors.insert("biases".to_string(), Tensor::from_vec(offsets.clone(), (2, 2), &device).unwrap());
+        tensors.insert("bias".to_string(), Tensor::from_vec(bias.clone(), 2, &device).unwrap());
+        let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
+        let embedding = AffineWeight::load(128, 2, &vb).unwrap();
+        let ids = Tensor::from_vec(vec![1u32, 0, 1], (1, 3), &device).unwrap();
+        let rows = embedding.embedding(&ids).unwrap().to_vec3::<f32>().unwrap();
+        assert_eq!(rows[0][0], rows[0][2]);
+        let first = (packed[32] & 255) as f32 * scales[2] + offsets[2];
+        assert_eq!(rows[0][0][0], first);
+        let bad = Tensor::from_vec(vec![2u32], (1, 1), &device).unwrap();
+        assert!(embedding.embedding(&bad).is_err());
+        let l = linear(128, 2, vb).unwrap();
+        let packed_size = match &l {
+            Linear::Quantized { weight: QMatMul::QTensor(weight), .. } => Some(weight.storage_size_in_bytes()),
+            _ => None,
+        };
+        assert!(packed_size.is_some_and(|size| size < 128 * 2 * std::mem::size_of::<f32>()));
+        let input: Vec<f32> = (0..128).map(|i| ((i as f32) * 0.2).sin()).collect();
+        let x = Tensor::from_vec(input.clone(), (1, 128), &device).unwrap();
+        let got = l.forward(&x).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        for row in 0..2 {
+            let mut expected = bias[row];
+            let mut magnitude = 0.0;
+            for col in 0..128 {
+                let word = packed[row * 32 + col / 4];
+                let value = ((word >> (8 * (col % 4))) & 255) as f32 * scales[row * 2 + col / 64] + offsets[row * 2 + col / 64];
+                expected += input[col] * value;
+                magnitude += (input[col] * value).abs();
+            }
+            assert!((got[row] - expected).abs() < 0.02 * magnitude.max(1.0), "{} vs {expected}", got[row]);
+        }
+    }
 
     #[test]
     fn a_decoder_mlp_over_rows_matches_linear_per_batch() {

@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use lightcraft_segment::{BackboneAccel, Device, Sam3, WeightReader};
+use lightcraft_segment::{BackboneAccel, Click, Device, Sam3, WeightReader};
 
 fn model_dir() -> Option<PathBuf> {
     // only `$LIGHTCRAFT_SAM3_DIR`, as the GPU tests: never whatever is in the user's model folder
@@ -55,4 +55,48 @@ fn an_accelerator_that_cannot_be_built_loads_candles_backbone() {
     assert!(!m.accelerated());
     assert_eq!(m.backbone_device(), "CPU");
     assert_eq!(m.backbone_fallback().as_deref(), Some("no GPU adapter"));
+}
+
+#[test]
+fn quantized_checkpoint_runs_masks_on_cpu() {
+    let Some(dir) = std::env::var_os("LIGHTCRAFT_SAM3_QUANTIZED_DIR").map(PathBuf::from) else {
+        lightcraft_testkit::skip!(Model, "set LIGHTCRAFT_SAM3_QUANTIZED_DIR to an 8-bit model");
+        return;
+    };
+    let called = std::sync::atomic::AtomicBool::new(false);
+    let mut m = Sam3::load_accelerated(&dir, Device::Cpu, |_| {
+        called.store(true, std::sync::atomic::Ordering::Relaxed);
+        Err("the 8-bit model must not use the GPU".into())
+    })
+    .unwrap();
+    assert!(!called.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!m.accelerated());
+    assert_eq!(m.backbone_device(), "CPU");
+    assert!(m.backbone_fallback().is_some());
+    let (w, h) = (64, 48);
+    let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i % 251) as u8).collect();
+    let started = std::time::Instant::now();
+    let mut enc = m.encode(&rgb, w, h).unwrap();
+    eprintln!("8-bit CPU backbone: {:?}", started.elapsed());
+    let click = m.segment_clicks(&mut enc, &[Click { x: 0.5, y: 0.5, positive: true }]).unwrap();
+    assert!(click.logits.iter().all(|v| v.is_finite()));
+    let text = m.detect(&mut enc, "person").unwrap();
+    assert!(text.logits.iter().all(|v| v.is_finite()));
+    if let Some(dir) = std::env::var_os("LIGHTCRAFT_SAM3_BASELINE_DIR").map(PathBuf::from) {
+        let mut baseline = Sam3::load_cpu(&dir).unwrap();
+        let started = std::time::Instant::now();
+        let mut baseline_enc = baseline.encode(&rgb, w, h).unwrap();
+        eprintln!("F32 CPU backbone: {:?}", started.elapsed());
+        let original = baseline.segment_clicks(&mut baseline_enc, &[Click { x: 0.5, y: 0.5, positive: true }]).unwrap();
+        assert_eq!(click.logits.len(), original.logits.len());
+        let disagreement = click.logits.iter().zip(&original.logits).filter(|(a, b)| (**a > 0.0) != (**b > 0.0)).count();
+        eprintln!("Click-mask disagreement: {disagreement}/{}", click.logits.len());
+        assert!(disagreement < click.logits.len() / 100, "quantized and original click masks differ substantially");
+        let original_text = baseline.detect(&mut baseline_enc, "person").unwrap();
+        assert_eq!(text.logits.len(), original_text.logits.len());
+        let scale = original_text.logits.iter().fold(1e-6f32, |a, b| a.max(b.abs()));
+        let error = text.logits.iter().zip(&original_text.logits).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+        eprintln!("Text logits max relative error: {}", error / scale);
+        assert!(error < 0.25 * scale, "quantized and original text detections differ substantially");
+    }
 }

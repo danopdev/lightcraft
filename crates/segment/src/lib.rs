@@ -288,7 +288,13 @@ impl Sam3 {
         }
         let weights = weights::Weights::open(&dir.join(WEIGHTS_FILE))?;
         hugging_face_format(&weights)?;
+        let fallback = (weights.quantized() && !device.is_cpu()).then_some("8-bit SAM 3 runs on the CPU".to_string());
+        let device = if weights.quantized() { Device::Cpu } else { device };
         let model = Self::unloaded(dir, device, weights, None);
+        if let Some(reason) = fallback {
+            log::warn!("{reason}");
+            *model.fallback.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason);
+        }
         model.candle_backbone()?;
         Ok(model)
     }
@@ -303,6 +309,14 @@ impl Sam3 {
     ) -> Result<Self> {
         let reader = WeightReader::open(dir)?;
         hugging_face_format(&reader.0)?;
+        if reader.0.quantized() {
+            let reason = "8-bit SAM 3 runs on the CPU".to_string();
+            log::warn!("{reason}");
+            let model = Self::unloaded(dir, Device::Cpu, reader.0, None);
+            *model.fallback.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason);
+            model.candle_backbone()?;
+            return Ok(model);
+        }
         match make(&reader) {
             Ok(accel) => {
                 log::info!("SAM 3 backbone on {}", accel.device());

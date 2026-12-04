@@ -14,9 +14,10 @@ use std::f32::consts::FRAC_1_SQRT_2;
 
 use candle_core::cpu::erf::erf_f32;
 use candle_core::{CpuStorage, CustomOp1, CustomOp2, CustomOp3, D, IndexOp, Layout, Shape, Tensor, bail};
-use candle_nn::{ConvTranspose2d, Linear};
+use candle_nn::ConvTranspose2d;
 use rayon::prelude::*;
 
+use crate::nn::Linear;
 use crate::{Error, Result};
 
 /// A `b × h × w` token grid (row-major, `heads × head_dim` channels) attended in non-overlapping
@@ -98,7 +99,7 @@ fn values<'a>(s: &'a CpuStorage, l: &Layout) -> candle_core::Result<&'a [f32]> {
 /// `x · Wᵀ` over the rows of `x` (`[…, K]`) as `[rows, N]`: `Linear::forward` without the bias.
 fn product(x: &Tensor, l: &Linear) -> Result<Tensor> {
     let k = x.dim(D::Minus1)?;
-    Ok(x.reshape(((), k))?.matmul(&l.weight().t()?)?)
+    Ok(l.product(&x.reshape(((), k))?)?)
 }
 
 fn bias(l: &Linear) -> Result<&Tensor> {
@@ -493,13 +494,13 @@ mod tests {
     #[test]
     fn fused_linears_match_the_tensor_ops() {
         let x = randn(&[3, 5, 7]);
-        let l = Linear::new(randn(&[6, 7]), Some(randn(&[6])));
+        let l = Linear::Dense(candle_nn::Linear::new(randn(&[6, 7]), Some(randn(&[6]))));
         let y = l.forward(&x).unwrap().reshape((15, 6)).unwrap();
         close("gelu", &linear_act(&x, &l, true).unwrap(), &y.gelu_erf().unwrap());
         close("relu", &linear_act(&x, &l, false).unwrap(), &y.relu().unwrap());
         let r = randn(&[3, 5, 6]);
         close("residual", &linear_add(&x, &l, &r).unwrap(), &(&r + l.forward(&x).unwrap()).unwrap());
-        assert!(linear_act(&x, &Linear::new(randn(&[6, 7]), None), true).is_err());
+        assert!(linear_act(&x, &Linear::Dense(candle_nn::Linear::new(randn(&[6, 7]), None)), true).is_err());
     }
 
     #[test]

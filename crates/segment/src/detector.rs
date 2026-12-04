@@ -10,12 +10,12 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use candle_core::{D, Device, IndexOp, Module, Tensor};
-use candle_nn::{Conv2d, Conv2dConfig, LayerNorm, Linear, VarBuilder};
+use candle_nn::{Conv2d, Conv2dConfig, LayerNorm, VarBuilder};
 
 use crate::clip::TextEncoder;
 use crate::neck::{FPN, Neck};
 use crate::nn::{
-    Attention, DecoderMlp, GroupNormRelu, Mlp, TORCH_LN_EPS, cxcywh_to_xyxy, inverse_sigmoid, linear, ln, padding_bias, sine_grid, to_vec,
+    Attention, DecoderMlp, GroupNormRelu, Linear, Mlp, TORCH_LN_EPS, cxcywh_to_xyxy, inverse_sigmoid, linear, ln, padding_bias, sine_grid, to_vec,
 };
 use crate::{BackboneAccel, Error, Prediction, Result, cpu};
 
